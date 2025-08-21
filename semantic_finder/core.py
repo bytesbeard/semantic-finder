@@ -1,154 +1,195 @@
-"""Core data structures and utilities for semantic-finder."""
+"""Core functionality for semantic search."""
 
-from dataclasses import dataclass, field
-from typing import List, Dict, Any, Optional
+from typing import List, Optional, Union
 import numpy as np
 
+from .storage import VectorStorage
+from .embeddings import EmbeddingBackend, get_backend
+from .collections import CollectionManager
+from .search import (
+    SearchQuery, SearchResult, SearchStrategy,
+    CosineSimilaritySearch, HybridSearch, QueryProcessor
+)
 
-@dataclass
-class Document:
-    """Represents a document with its text and embedding."""
-    id: str
-    text: str
-    embedding: np.ndarray
-    metadata: Dict[str, Any] = field(default_factory=dict)
+
+class SemanticFinder:
+    """Main class for semantic search operations."""
     
-    def __post_init__(self):
-        if isinstance(self.embedding, list):
-            self.embedding = np.array(self.embedding, dtype=np.float32)
-    
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "id": self.id,
-            "text": self.text,
-            "embedding": self.embedding.tolist(),
-            "metadata": self.metadata,
-        }
-    
-    @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "Document":
-        return cls(
-            id=data["id"],
-            text=data["text"],
-            embedding=np.array(data["embedding"], dtype=np.float32),
-            metadata=data.get("metadata", {}),
+    def __init__(self, db_path: str = "vectors.db", 
+                 embedding_backend: Optional[Union[str, EmbeddingBackend]] = None):
+        """Initialize the semantic finder.
+        
+        Args:
+            db_path: Path to SQLite database file
+            embedding_backend: Either a backend name ('local', 'openai') or an EmbeddingBackend instance
+        """
+        self.storage = VectorStorage(db_path)
+        
+        if embedding_backend is None:
+            self.embeddings = get_backend("local")
+        elif isinstance(embedding_backend, str):
+            self.embeddings = get_backend(embedding_backend)
+        else:
+            self.embeddings = embedding_backend
+        
+        self.collections = CollectionManager(self.storage)
+        self._query_processor = QueryProcessor(
+            embed_fn=self.embeddings.encode,
+            fetch_fn=self._fetch_candidates
         )
-
-
-@dataclass
-class SearchResult:
-    """Represents a search result with similarity score."""
-    document: Document
-    score: float
     
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "document": self.document.to_dict(),
-            "score": self.score,
-        }
-
-
-@dataclass
-class TextChunk:
-    """Represents a chunk of text extracted from a larger document."""
-    text: str
-    start_index: int
-    end_index: int
-    source_id: Optional[str] = None
-    chunk_index: int = 0
-
-
-def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
-    """Calculate cosine similarity between two vectors."""
-    norm_a = np.linalg.norm(a)
-    norm_b = np.linalg.norm(b)
+    def _fetch_candidates(self, collections: Optional[List[str]] = None) -> List[tuple]:
+        """Fetch candidate documents for search."""
+        if collections:
+            all_docs = []
+            for coll_name in collections:
+                docs = self.storage.get_all_documents(collection=coll_name)
+                for doc in docs:
+                    all_docs.append((*doc, coll_name))
+            return all_docs
+        else:
+            docs = self.storage.get_all_documents()
+            return [(d[0], d[1], d[2], d[3], None) for d in docs]
     
-    if norm_a == 0 or norm_b == 0:
-        return 0.0
-    
-    return float(np.dot(a, b) / (norm_a * norm_b))
-
-
-def batch_cosine_similarity(
-    query: np.ndarray,
-    vectors: np.ndarray,
-) -> np.ndarray:
-    """Calculate cosine similarity between a query and multiple vectors."""
-    query_norm = np.linalg.norm(query)
-    if query_norm == 0:
-        return np.zeros(len(vectors))
-    
-    query_normalized = query / query_norm
-    
-    vector_norms = np.linalg.norm(vectors, axis=1, keepdims=True)
-    vector_norms = np.where(vector_norms == 0, 1, vector_norms)
-    vectors_normalized = vectors / vector_norms
-    
-    return np.dot(vectors_normalized, query_normalized)
-
-
-class TextSplitter:
-    """Utility for splitting text into chunks."""
-    
-    def __init__(
-        self,
-        chunk_size: int = 500,
-        chunk_overlap: int = 50,
-        separator: str = " ",
-    ):
-        self.chunk_size = chunk_size
-        self.chunk_overlap = chunk_overlap
-        self.separator = separator
-    
-    def split(self, text: str, source_id: Optional[str] = None) -> List[TextChunk]:
-        """Split text into overlapping chunks."""
-        if not text:
-            return []
+    def index(self, document_id: str, content: str, 
+              metadata: Optional[dict] = None,
+              collection: Optional[str] = None) -> None:
+        """Index a document for semantic search.
         
-        chunks = []
-        start = 0
-        chunk_index = 0
+        Args:
+            document_id: Unique identifier for the document
+            content: Text content to index
+            metadata: Optional metadata dictionary
+            collection: Optional collection name
+        """
+        embedding = self.embeddings.encode(content)
+        self.storage.store(document_id, content, embedding, metadata, collection)
+    
+    def index_batch(self, documents: List[dict], 
+                    collection: Optional[str] = None) -> int:
+        """Index multiple documents at once.
         
-        while start < len(text):
-            end = start + self.chunk_size
+        Args:
+            documents: List of dicts with 'id', 'content', and optional 'metadata'
+            collection: Optional collection name for all documents
             
-            if end < len(text):
-                sep_pos = text.rfind(self.separator, start, end)
-                if sep_pos > start:
-                    end = sep_pos + len(self.separator)
-            else:
-                end = len(text)
+        Returns:
+            Number of documents indexed
+        """
+        count = 0
+        for doc in documents:
+            doc_id = doc.get("id") or doc.get("document_id")
+            content = doc.get("content") or doc.get("text")
+            metadata = doc.get("metadata", {})
             
-            chunk_text = text[start:end].strip()
-            if chunk_text:
-                chunks.append(TextChunk(
-                    text=chunk_text,
-                    start_index=start,
-                    end_index=end,
-                    source_id=source_id,
-                    chunk_index=chunk_index,
-                ))
-                chunk_index += 1
-            
-            start = end - self.chunk_overlap
-            if start >= len(text):
-                break
-            if end == len(text):
-                break
+            if doc_id and content:
+                self.index(doc_id, content, metadata, collection)
+                count += 1
         
-        return chunks
+        return count
     
-    def split_documents(
-        self,
-        texts: List[str],
-        source_ids: Optional[List[str]] = None,
-    ) -> List[TextChunk]:
-        """Split multiple texts into chunks."""
-        if source_ids is None:
-            source_ids = [None] * len(texts)
+    def search(self, query: Union[str, SearchQuery], 
+               top_k: int = 10,
+               threshold: float = 0.0,
+               collections: Optional[List[str]] = None,
+               strategy: Optional[SearchStrategy] = None) -> List[SearchResult]:
+        """Search for semantically similar documents.
         
-        all_chunks = []
-        for text, source_id in zip(texts, source_ids):
-            all_chunks.extend(self.split(text, source_id))
+        Args:
+            query: Search query text or SearchQuery object
+            top_k: Number of results to return
+            threshold: Minimum similarity score (0-1)
+            collections: Optional list of collections to search
+            strategy: Optional custom search strategy
+            
+        Returns:
+            List of SearchResult objects
+        """
+        if isinstance(query, str):
+            search_query = SearchQuery(
+                text=query,
+                top_k=top_k,
+                threshold=threshold,
+                collections=collections
+            )
+        else:
+            search_query = query
         
-        return all_chunks
+        return self._query_processor.execute(search_query, strategy)
+    
+    def hybrid_search(self, query: str, top_k: int = 10,
+                      threshold: float = 0.0,
+                      vector_weight: float = 0.7,
+                      keyword_weight: float = 0.3,
+                      collections: Optional[List[str]] = None) -> List[SearchResult]:
+        """Perform hybrid search combining vector and keyword matching.
+        
+        Args:
+            query: Search query text
+            top_k: Number of results to return
+            threshold: Minimum combined score
+            vector_weight: Weight for vector similarity (0-1)
+            keyword_weight: Weight for keyword matching (0-1)
+            collections: Optional list of collections to search
+        """
+        strategy = HybridSearch(
+            top_k=top_k,
+            threshold=threshold,
+            vector_weight=vector_weight,
+            keyword_weight=keyword_weight
+        )
+        strategy.set_query_terms(query.split())
+        
+        search_query = SearchQuery(
+            text=query,
+            top_k=top_k,
+            threshold=threshold,
+            collections=collections
+        )
+        
+        return self._query_processor.execute(search_query, strategy)
+    
+    def delete(self, document_id: str) -> bool:
+        """Delete a document from the index.
+        
+        Args:
+            document_id: ID of document to delete
+            
+        Returns:
+            True if document was deleted
+        """
+        return self.storage.delete(document_id)
+    
+    def get(self, document_id: str) -> Optional[dict]:
+        """Retrieve a document by ID.
+        
+        Args:
+            document_id: ID of document to retrieve
+            
+        Returns:
+            Document dict or None if not found
+        """
+        result = self.storage.get(document_id)
+        if result:
+            return {
+                "id": result[0],
+                "content": result[1],
+                "metadata": result[3]
+            }
+        return None
+    
+    def count(self, collection: Optional[str] = None) -> int:
+        """Get the number of indexed documents.
+        
+        Args:
+            collection: Optional collection to count
+        """
+        return self.storage.count(collection)
+    
+    def clear(self, collection: Optional[str] = None) -> None:
+        """Clear all indexed documents.
+        
+        Args:
+            collection: Optional collection to clear
+        """
+        self.storage.clear(collection)
