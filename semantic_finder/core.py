@@ -1,195 +1,181 @@
-"""Core functionality for semantic search."""
+"""Core functionality for the semantic finder library.
 
-from typing import List, Optional, Union
-import numpy as np
+This module provides the main SemanticFinder class that orchestrates
+vector storage, embeddings, and search operations.
+"""
+
+from typing import List, Dict, Any, Optional, Union
 
 from .storage import VectorStorage
-from .embeddings import EmbeddingBackend, get_backend
-from .collections import CollectionManager
-from .search import (
-    SearchQuery, SearchResult, SearchStrategy,
-    CosineSimilaritySearch, HybridSearch, QueryProcessor
-)
+from .embeddings import EmbeddingBackend, get_embedding_backend
+from .search import SearchEngine, SearchResult
+from .collections import Collection
 
 
 class SemanticFinder:
-    """Main class for semantic search operations."""
+    """Main interface for semantic search operations.
     
-    def __init__(self, db_path: str = "vectors.db", 
-                 embedding_backend: Optional[Union[str, EmbeddingBackend]] = None):
-        """Initialize the semantic finder.
+    This class provides a high-level API for indexing documents and
+    performing semantic similarity searches.
+    
+    Attributes:
+        storage: The vector storage backend.
+        embedding_backend: The text embedding provider.
+        search_engine: The search engine for similarity queries.
+    
+    Example:
+        >>> finder = SemanticFinder(db_path="my_index.db")
+        >>> finder.index("doc1", "This is a sample document.")
+        >>> results = finder.search("sample text", top_k=5)
+    """
+    
+    def __init__(
+        self,
+        db_path: str = "semantic_finder.db",
+        embedding_backend: Optional[str] = None,
+        embedding_config: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """Initialize the SemanticFinder.
         
         Args:
-            db_path: Path to SQLite database file
-            embedding_backend: Either a backend name ('local', 'openai') or an EmbeddingBackend instance
+            db_path: Path to the SQLite database file.
+            embedding_backend: Name of the embedding backend to use.
+                Defaults to 'sentence-transformers'.
+            embedding_config: Configuration options for the embedding backend.
         """
         self.storage = VectorStorage(db_path)
-        
-        if embedding_backend is None:
-            self.embeddings = get_backend("local")
-        elif isinstance(embedding_backend, str):
-            self.embeddings = get_backend(embedding_backend)
-        else:
-            self.embeddings = embedding_backend
-        
-        self.collections = CollectionManager(self.storage)
-        self._query_processor = QueryProcessor(
-            embed_fn=self.embeddings.encode,
-            fetch_fn=self._fetch_candidates
+        self._embedding_config = embedding_config or {}
+        self._backend_name = embedding_backend or "sentence-transformers"
+        self.embedding_backend: EmbeddingBackend = get_embedding_backend(
+            self._backend_name,
+            **self._embedding_config
         )
+        self.search_engine = SearchEngine(self.storage, self.embedding_backend)
+        self._collections: Dict[str, Collection] = {}
     
-    def _fetch_candidates(self, collections: Optional[List[str]] = None) -> List[tuple]:
-        """Fetch candidate documents for search."""
-        if collections:
-            all_docs = []
-            for coll_name in collections:
-                docs = self.storage.get_all_documents(collection=coll_name)
-                for doc in docs:
-                    all_docs.append((*doc, coll_name))
-            return all_docs
-        else:
-            docs = self.storage.get_all_documents()
-            return [(d[0], d[1], d[2], d[3], None) for d in docs]
-    
-    def index(self, document_id: str, content: str, 
-              metadata: Optional[dict] = None,
-              collection: Optional[str] = None) -> None:
+    def index(
+        self,
+        doc_id: str,
+        text: str,
+        metadata: Optional[Dict[str, Any]] = None,
+        collection: Optional[str] = None
+    ) -> None:
         """Index a document for semantic search.
         
         Args:
-            document_id: Unique identifier for the document
-            content: Text content to index
-            metadata: Optional metadata dictionary
-            collection: Optional collection name
+            doc_id: Unique identifier for the document.
+            text: The text content to index.
+            metadata: Optional metadata to associate with the document.
+            collection: Optional collection name to organize documents.
         """
-        embedding = self.embeddings.encode(content)
-        self.storage.store(document_id, content, embedding, metadata, collection)
+        embedding = self.embedding_backend.encode(text)
+        self.storage.store(
+            doc_id=doc_id,
+            embedding=embedding,
+            text=text,
+            metadata=metadata or {},
+            collection=collection
+        )
     
-    def index_batch(self, documents: List[dict], 
-                    collection: Optional[str] = None) -> int:
-        """Index multiple documents at once.
+    def index_batch(
+        self,
+        documents: List[Dict[str, Any]],
+        collection: Optional[str] = None
+    ) -> int:
+        """Index multiple documents in a batch.
         
         Args:
-            documents: List of dicts with 'id', 'content', and optional 'metadata'
-            collection: Optional collection name for all documents
-            
-        Returns:
-            Number of documents indexed
-        """
-        count = 0
-        for doc in documents:
-            doc_id = doc.get("id") or doc.get("document_id")
-            content = doc.get("content") or doc.get("text")
-            metadata = doc.get("metadata", {})
-            
-            if doc_id and content:
-                self.index(doc_id, content, metadata, collection)
-                count += 1
+            documents: List of document dicts with 'id', 'text', and optional 'metadata'.
+            collection: Optional collection name for all documents.
         
-        return count
+        Returns:
+            Number of documents successfully indexed.
+        """
+        texts = [doc["text"] for doc in documents]
+        embeddings = self.embedding_backend.encode_batch(texts)
+        
+        indexed_count = 0
+        for doc, embedding in zip(documents, embeddings):
+            self.storage.store(
+                doc_id=doc["id"],
+                embedding=embedding,
+                text=doc["text"],
+                metadata=doc.get("metadata", {}),
+                collection=collection
+            )
+            indexed_count += 1
+        
+        return indexed_count
     
-    def search(self, query: Union[str, SearchQuery], 
-               top_k: int = 10,
-               threshold: float = 0.0,
-               collections: Optional[List[str]] = None,
-               strategy: Optional[SearchStrategy] = None) -> List[SearchResult]:
+    def search(
+        self,
+        query: str,
+        top_k: int = 10,
+        collection: Optional[str] = None,
+        threshold: Optional[float] = None
+    ) -> List[SearchResult]:
         """Search for semantically similar documents.
         
         Args:
-            query: Search query text or SearchQuery object
-            top_k: Number of results to return
-            threshold: Minimum similarity score (0-1)
-            collections: Optional list of collections to search
-            strategy: Optional custom search strategy
-            
-        Returns:
-            List of SearchResult objects
-        """
-        if isinstance(query, str):
-            search_query = SearchQuery(
-                text=query,
-                top_k=top_k,
-                threshold=threshold,
-                collections=collections
-            )
-        else:
-            search_query = query
+            query: The search query text.
+            top_k: Maximum number of results to return.
+            collection: Optional collection to search within.
+            threshold: Optional minimum similarity score (0-1).
         
-        return self._query_processor.execute(search_query, strategy)
+        Returns:
+            List of SearchResult objects sorted by relevance.
+        """
+        return self.search_engine.search(
+            query=query,
+            top_k=top_k,
+            collection=collection,
+            threshold=threshold
+        )
     
-    def hybrid_search(self, query: str, top_k: int = 10,
-                      threshold: float = 0.0,
-                      vector_weight: float = 0.7,
-                      keyword_weight: float = 0.3,
-                      collections: Optional[List[str]] = None) -> List[SearchResult]:
-        """Perform hybrid search combining vector and keyword matching.
+    def get_collection(self, name: str) -> Collection:
+        """Get or create a named collection.
         
         Args:
-            query: Search query text
-            top_k: Number of results to return
-            threshold: Minimum combined score
-            vector_weight: Weight for vector similarity (0-1)
-            keyword_weight: Weight for keyword matching (0-1)
-            collections: Optional list of collections to search
+            name: The collection name.
+        
+        Returns:
+            A Collection instance for organizing documents.
         """
-        strategy = HybridSearch(
-            top_k=top_k,
-            threshold=threshold,
-            vector_weight=vector_weight,
-            keyword_weight=keyword_weight
-        )
-        strategy.set_query_terms(query.split())
-        
-        search_query = SearchQuery(
-            text=query,
-            top_k=top_k,
-            threshold=threshold,
-            collections=collections
-        )
-        
-        return self._query_processor.execute(search_query, strategy)
+        if name not in self._collections:
+            self._collections[name] = Collection(
+                name=name,
+                finder=self
+            )
+        return self._collections[name]
     
-    def delete(self, document_id: str) -> bool:
+    def delete(self, doc_id: str) -> bool:
         """Delete a document from the index.
         
         Args:
-            document_id: ID of document to delete
-            
+            doc_id: The document ID to delete.
+        
         Returns:
-            True if document was deleted
+            True if the document was deleted, False if not found.
         """
-        return self.storage.delete(document_id)
+        return self.storage.delete(doc_id)
     
-    def get(self, document_id: str) -> Optional[dict]:
-        """Retrieve a document by ID.
+    def clear(self, collection: Optional[str] = None) -> int:
+        """Clear all documents or a specific collection.
         
         Args:
-            document_id: ID of document to retrieve
-            
+            collection: Optional collection name to clear.
+                If None, clears all documents.
+        
         Returns:
-            Document dict or None if not found
+            Number of documents deleted.
         """
-        result = self.storage.get(document_id)
-        if result:
-            return {
-                "id": result[0],
-                "content": result[1],
-                "metadata": result[3]
-            }
-        return None
+        return self.storage.clear(collection=collection)
     
-    def count(self, collection: Optional[str] = None) -> int:
-        """Get the number of indexed documents.
-        
-        Args:
-            collection: Optional collection to count
-        """
-        return self.storage.count(collection)
-    
-    def clear(self, collection: Optional[str] = None) -> None:
-        """Clear all indexed documents.
-        
-        Args:
-            collection: Optional collection to clear
-        """
-        self.storage.clear(collection)
+    def __repr__(self) -> str:
+        """Return string representation of the finder."""
+        return (
+            f"SemanticFinder("
+            f"backend='{self._backend_name}', "
+            f"documents={self.storage.count()}"
+            f")"
+        )
