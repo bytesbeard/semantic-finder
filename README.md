@@ -4,4 +4,4 @@ A lightweight vector search library for finding semantically similar text snippe
 
 ## Updates
 
-Commit 6
+Commit 7
